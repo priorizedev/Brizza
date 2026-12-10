@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:datePickerDialogTheme">@style/CustomDatePickerDialogTheme</item>
+    </style>
+
+    <style name="CustomDatePickerDialogTheme" parent="android:Theme.DeviceDefault.Light.Dialog">
+        <item name="android:colorAccent">#2563EB</item>
+    </style>
+</resources>

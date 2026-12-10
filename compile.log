@@ -1,0 +1,86 @@
+Starting a Gradle Daemon, 1 busy Daemon could not be reused, use --status for details
+Reusing configuration cache.
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig UP-TO-DATE
+> Task :app:generateDebugResources UP-TO-DATE
+> Task :app:packageDebugResources UP-TO-DATE
+> Task :app:processDebugNavigationResources UP-TO-DATE
+> Task :app:parseDebugLocalResources UP-TO-DATE
+> Task :app:generateDebugRFile UP-TO-DATE
+> Task :app:kspDebugKotlin UP-TO-DATE
+> Task :app:compileDebugKotlin
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:540:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:655:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:680:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:713:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1149:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1358:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1411:29 None of the following candidates is applicable:
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color = ...): Unit
+fun HighlightedSectionHeader(title: String, icon: ImageVector, color: Color): Unit
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1964:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1970:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1982:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:1988:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2000:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2006:33 Unresolved reference 'AttributeCell'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2381:13 Unresolved reference 'AnimatedVisibility'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2388:22 Unresolved reference 'zIndex'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2390:17 @Composable invocations can only happen from the context of a @Composable function
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2391:43 @Composable invocations can only happen from the context of a @Composable function
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2393:46 @Composable invocations can only happen from the context of a @Composable function
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2458:1 Modifier 'private' is not applicable to 'local function'.
+e: file:///app/applet/app/src/main/java/com/priorizedev/brizza/ui/screens/AmbienteDetalhesScreen.kt:2526:2 Syntax error: Expecting '}'.
+
+> Task :app:compileDebugKotlin FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:compileDebugKotlin'.
+> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction
+   > Compilation error. See log for more details
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+
+BUILD FAILED in 1m 1s
+8 actionable tasks: 1 executed, 7 up-to-date
+Configuration cache entry reused.
