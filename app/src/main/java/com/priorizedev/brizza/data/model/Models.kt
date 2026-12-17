@@ -450,7 +450,7 @@ data class ConfigPlano(
 
 data class AppConfig(
     @Json(name = "id") val id: Int = 1,
-    @Json(name = "latest_version") val latestVersion: String = "1.27",
+    @Json(name = "latest_version") val latestVersion: String = "1.29",
     @Json(name = "maintenance_enabled") val maintenanceEnabled: Boolean = false,
     @Json(name = "maintenance_message") val maintenanceMessage: String = "Estamos atualizando o sistema.",
     @Json(name = "maintenance_until") val maintenanceUntil: String = "",

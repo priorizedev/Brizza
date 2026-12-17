@@ -687,14 +687,24 @@ object ReportUtils {
         cliente: Cliente,
         tecnico: Tecnico?,
         equipamento: Equipamento?,
-        ambiente: Ambiente? = null
+        ambiente: Ambiente? = null,
+        includeSignatures: Boolean = true,
+        forceShowSignaturesWhenEnabled: Boolean = false,
+        companyLogoBitmap: Bitmap? = null,
+        companyNameOverride: String? = null,
+        companyCnpjOverride: String? = null,
+        companyPhoneOverride: String? = null,
+        companyEmailOverride: String? = null,
+        companySloganOverride: String? = null
     ): Int {
         val sharedPrefs = context.getSharedPreferences("climagest_prefs", Context.MODE_PRIVATE)
-        val companyName = sharedPrefs.getString("company_name", "Ar Control Climatização")?.takeIf { it.isNotBlank() } ?: "Ar Control Climatização"
-        val companyCnpj = (sharedPrefs.getString("company_cnpj", "") ?: "").trim()
-        val companyPhone = (sharedPrefs.getString("company_phone", "") ?: "").trim()
-        val companyEmail = (sharedPrefs.getString("company_email", "") ?: "").trim()
-        val companySlogan = (sharedPrefs.getString("company_slogan", "") ?: "").trim()
+        val companyName = (companyNameOverride?.takeIf { it.isNotBlank() }
+            ?: sharedPrefs.getString("company_name", "Ar Control Climatização")?.takeIf { it.isNotBlank() }
+            ?: "Ar Control Climatização").trim()
+        val companyCnpj = (companyCnpjOverride ?: sharedPrefs.getString("company_cnpj", "") ?: "").trim()
+        val companyPhone = (companyPhoneOverride ?: sharedPrefs.getString("company_phone", "") ?: "").trim()
+        val companyEmail = (companyEmailOverride ?: sharedPrefs.getString("company_email", "") ?: "").trim()
+        val companySlogan = (companySloganOverride ?: sharedPrefs.getString("company_slogan", "") ?: "").trim()
 
         val paintText = Paint().apply {
             isAntiAlias = true
@@ -739,45 +749,69 @@ object ReportUtils {
             val barRect = RectF(34f, 32f, 38f, 98f)
             canvas.drawRoundRect(barRect, 2f, 2f, paintAccentBar)
 
-            val displayTitle = if (companyName.length > 30) companyName.take(28) + "..." else companyName
-            val contactLineB = buildList {
+            var textStartX = 48f
+            if (companyLogoBitmap != null && !companyLogoBitmap.isRecycled && companyLogoBitmap.width > 0 && companyLogoBitmap.height > 0) {
+                val logoBox = RectF(46f, 35f, 102f, 95f)
+                val logoBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+                canvas.drawRoundRect(logoBox, 8f, 8f, logoBgPaint)
+                val pad = 4f
+                val availW = logoBox.width() - pad * 2f
+                val availH = logoBox.height() - pad * 2f
+                val scale = minOf(availW / companyLogoBitmap.width.toFloat(), availH / companyLogoBitmap.height.toFloat())
+                val dw = companyLogoBitmap.width * scale
+                val dh = companyLogoBitmap.height * scale
+                val dl = logoBox.left + (logoBox.width() - dw) / 2f
+                val dt = logoBox.top + (logoBox.height() - dh) / 2f
+                val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(companyLogoBitmap, null, RectF(dl, dt, dl + dw, dt + dh), bmpPaint)
+                textStartX = 112f
+            }
+
+            val maxTitleChars = if (companyLogoBitmap != null) 24 else 30
+            val maxSloganChars = if (companyLogoBitmap != null) 38 else 48
+            val maxContactChars = if (companyLogoBitmap != null) 46 else 60
+            val displayTitle = if (companyName.length > maxTitleChars) companyName.take(maxTitleChars - 2) + "..." else companyName
+            val rawContactLineB = buildList {
                 if (companyCnpj.isNotBlank()) add("CNPJ: $companyCnpj")
                 if (companyPhone.isNotBlank()) add("Tel: $companyPhone")
                 if (companyEmail.isNotBlank()) add(companyEmail)
             }.joinToString("   •   ")
+            val contactLineB = if (rawContactLineB.length > maxContactChars) {
+                rawContactLineB.take(maxContactChars - 3) + "..."
+            } else rawContactLineB
 
             if (companySlogan.isNotBlank()) {
                 // Company Title
                 paintText.color = Color.WHITE
                 paintText.textSize = 15f
                 paintText.isFakeBoldText = true
-                canvas.drawText(displayTitle, 48f, 52f, paintText)
+                canvas.drawText(displayTitle, textStartX, 52f, paintText)
 
                 // Slogan
                 paintText.textSize = 8f
                 paintText.isFakeBoldText = true
                 paintText.color = Color.parseColor("#94A3B8") // Slate 400
-                val displaySlogan = if (companySlogan.length > 48) companySlogan.take(45) + "..." else companySlogan
-                canvas.drawText(displaySlogan, 48f, 68f, paintText)
+                val displaySlogan = if (companySlogan.length > maxSloganChars) companySlogan.take(maxSloganChars - 3) + "..." else companySlogan
+                canvas.drawText(displaySlogan, textStartX, 68f, paintText)
 
                 // Contact info
                 if (contactLineB.isNotBlank()) {
                     paintText.textSize = 8.5f
                     paintText.isFakeBoldText = false
                     paintText.color = Color.parseColor("#CBD5E1") // Slate 300
-                    canvas.drawText(contactLineB, 48f, 88f, paintText)
+                    canvas.drawText(contactLineB, textStartX, 88f, paintText)
                 }
             } else {
                 paintText.color = Color.WHITE
                 paintText.textSize = 15f
                 paintText.isFakeBoldText = true
-                canvas.drawText(displayTitle, 48f, 58f, paintText)
+                canvas.drawText(displayTitle, textStartX, 58f, paintText)
 
                 if (contactLineB.isNotBlank()) {
                     paintText.textSize = 8.5f
                     paintText.isFakeBoldText = false
                     paintText.color = Color.parseColor("#CBD5E1")
-                    canvas.drawText(contactLineB, 48f, 80f, paintText)
+                    canvas.drawText(contactLineB, textStartX, 80f, paintText)
                 }
             }
 
@@ -1247,9 +1281,10 @@ object ReportUtils {
 
         y += totalRowHeight + 16f
 
-        // --- 5. TERMO DE CONFORMIDADE E ASSINATURAS (Apenas se houver assinatura do cliente) ---
+        // --- 5. TERMO DE CONFORMIDADE E ASSINATURAS ---
         val temAssinaturaCliente = os.assinaturaDigital.isNotBlank()
-        if (temAssinaturaCliente) {
+        val mostrarAssinaturas = includeSignatures && (forceShowSignaturesWhenEnabled || temAssinaturaCliente)
+        if (mostrarAssinaturas) {
             checkAndCreateNewPageB(120f)
             drawSectionHeaderB("5. Termo de Conformidade e Assinaturas", "VALIDAÇÃO")
 
@@ -1268,6 +1303,14 @@ object ReportUtils {
             canvas.drawRoundRect(tecBoxRect, 6f, 6f, whiteSigBg)
             canvas.drawRoundRect(tecBoxRect, 6f, 6f, paintCardBorder)
 
+            if (!tecnico?.assinaturaDigital.isNullOrBlank()) {
+                val tecSigBitmap = base64ToBitmap(tecnico!!.assinaturaDigital)
+                if (tecSigBitmap != null) {
+                    val tecDestRect = RectF(48f, y + 4f, 28f + sigCardWidth - 20f, y + 42f)
+                    canvas.drawBitmap(tecSigBitmap, null, tecDestRect, null)
+                }
+            }
+
             canvas.drawLine(40f, y + 44f, 28f + sigCardWidth - 12f, y + 44f, paintLine)
             val sigNamePaint = Paint().apply { isAntiAlias = true; color = Color.parseColor("#0F172A"); textSize = 9f; isFakeBoldText = true }
             val sigDocPaint = Paint().apply { isAntiAlias = true; color = Color.parseColor("#64748B"); textSize = 8f }
@@ -1283,10 +1326,12 @@ object ReportUtils {
             canvas.drawRoundRect(cliBoxRect, 6f, 6f, paintCardBorder)
 
             // Draw Digital Signature Bitmap if available
-            val sigBitmap = base64ToBitmap(os.assinaturaDigital)
-            if (sigBitmap != null) {
-                val destRect = RectF(cliBoxX + 20f, y + 4f, 567f - 20f, y + 42f)
-                canvas.drawBitmap(sigBitmap, null, destRect, null)
+            if (temAssinaturaCliente) {
+                val sigBitmap = base64ToBitmap(os.assinaturaDigital)
+                if (sigBitmap != null) {
+                    val destRect = RectF(cliBoxX + 20f, y + 4f, 567f - 20f, y + 42f)
+                    canvas.drawBitmap(sigBitmap, null, destRect, null)
+                }
             }
 
             canvas.drawLine(cliBoxX + 12f, y + 44f, 567f - 12f, y + 44f, paintLine)
@@ -1307,7 +1352,16 @@ object ReportUtils {
         cliente: Cliente,
         tecnico: Tecnico?,
         equipamento: Equipamento?,
-        ambiente: Ambiente? = null
+        ambiente: Ambiente? = null,
+        includeSignatures: Boolean = true,
+        forceShowSignaturesWhenEnabled: Boolean = false,
+        companyLogoBitmap: Bitmap? = null,
+        companyNameOverride: String? = null,
+        companyCnpjOverride: String? = null,
+        companyPhoneOverride: String? = null,
+        companyEmailOverride: String? = null,
+        companySloganOverride: String? = null,
+        customOutputFile: File? = null
     ): File? {
         val pdfDocument = PdfDocument()
         renderOrdemServicoPdfTipoBToDoc(
@@ -1318,9 +1372,17 @@ object ReportUtils {
             cliente = cliente,
             tecnico = tecnico,
             equipamento = equipamento,
-            ambiente = ambiente
+            ambiente = ambiente,
+            includeSignatures = includeSignatures,
+            forceShowSignaturesWhenEnabled = forceShowSignaturesWhenEnabled,
+            companyLogoBitmap = companyLogoBitmap,
+            companyNameOverride = companyNameOverride,
+            companyCnpjOverride = companyCnpjOverride,
+            companyPhoneOverride = companyPhoneOverride,
+            companyEmailOverride = companyEmailOverride,
+            companySloganOverride = companySloganOverride
         )
-        val file = File(context.cacheDir, "Ordem_Servico_${os.numeroOrdem.replace("/", "-")}_TipoB.pdf")
+        val file = customOutputFile ?: File(context.cacheDir, "Ordem_Servico_${os.numeroOrdem.replace("/", "-")}_TipoB.pdf")
         return try {
             val fos = FileOutputStream(file)
             pdfDocument.writeTo(fos)

@@ -62,6 +62,7 @@ import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -257,7 +258,10 @@ fun LoginScreen(
         val focusManager = LocalFocusManager.current
         val keyboardController = LocalSoftwareKeyboardController.current
 
-        var email by remember { mutableStateOf("") }
+        val prefillEmail by viewModel.prefillLoginEmail.collectAsState()
+        val reloginNotice by viewModel.reloginNoticeMessage.collectAsState()
+
+        var email by remember { mutableStateOf(prefillEmail) }
         var senha by remember { mutableStateOf("") }
         var senhaVisible by remember { mutableStateOf(false) }
         var isLoading by remember { mutableStateOf(false) }
@@ -266,6 +270,12 @@ fun LoginScreen(
         var showForgotPasswordDialog by remember { mutableStateOf(false) }
         var recoverEmail by remember { mutableStateOf("") }
         var isRecovering by remember { mutableStateOf(false) }
+
+        LaunchedEffect(prefillEmail) {
+            if (email.isBlank() && prefillEmail.isNotBlank()) {
+                email = prefillEmail
+            }
+        }
 
         LaunchedEffect(feedbackMessage) {
             if (feedbackMessage != null) {
@@ -282,6 +292,7 @@ fun LoginScreen(
                 focusManager.clearFocus()
                 keyboardController?.hide()
                 feedbackMessage = null
+                viewModel.clearReloginNotice()
                 isLoading = true
                 viewModel.loginUser(email.trim(), senha.trim()) { success, msg ->
                     isLoading = false
@@ -359,11 +370,19 @@ fun LoginScreen(
                                 color = Color(0xFF0F172A)
                             )
 
+                            val activeBannerMessage = feedbackMessage ?: reloginNotice
+                            val activeBannerIsError = if (feedbackMessage != null) feedbackIsError else false
                             AuthFeedbackCard(
-                                message = feedbackMessage,
-                                isError = feedbackIsError,
-                                onDismiss = { feedbackMessage = null },
-                                onActionClick = if (!feedbackIsError && feedbackMessage?.contains("Redefinir", ignoreCase = true) == true) {
+                                message = activeBannerMessage,
+                                isError = activeBannerIsError,
+                                onDismiss = {
+                                    if (feedbackMessage != null) {
+                                        feedbackMessage = null
+                                    } else {
+                                        viewModel.clearReloginNotice()
+                                    }
+                                },
+                                onActionClick = if (!activeBannerIsError && activeBannerMessage?.contains("Redefinir", ignoreCase = true) == true) {
                                     onNavigateToResetPassword
                                 } else null
                             )

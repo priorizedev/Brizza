@@ -38,6 +38,26 @@ data class UsuarioUltimoAcessoPatch(
     @Json(name = "ultimo_acesso") val ultimoAcesso: String
 )
 
+data class UsuarioDispositivoInfo(
+    @Json(name = "versao_app") val versaoApp: String = "",
+    @Json(name = "modelo_dispositivo") val modeloDispositivo: String = "",
+    @Json(name = "fabricante") val fabricante: String = "",
+    @Json(name = "versao_android") val versaoAndroid: String = "",
+    @Json(name = "tipo_conexao") val tipoConexao: String = "",
+    @Json(name = "categoria_tela") val categoriaTela: String = "",
+    @Json(name = "total_acessos") val totalAcessos: Int = 0,
+    @Json(name = "ultima_sincronizacao") val ultimaSincronizacao: String = ""
+)
+
+data class UsuarioAcessoTelemetriaPatch(
+    @Json(name = "ultimo_acesso") val ultimoAcesso: String,
+    @Json(name = "info_dispositivo") val infoDispositivo: UsuarioDispositivoInfo
+)
+
+data class UsuarioInfoDispositivoPatch(
+    @Json(name = "info_dispositivo") val infoDispositivo: UsuarioDispositivoInfo
+)
+
 data class SupabaseUsuarioCore(
     @Json(name = "email") val email: String,
     @Json(name = "nome") val nome: String,
@@ -118,7 +138,8 @@ data class SupabaseUsuario(
     @Json(name = "assinatura_digital") val assinaturaDigital: String? = null,
     @Json(name = "tipo_conta") val tipoConta: String = "TECNICO",
     @Json(name = "metodo_pagamento") val metodoPagamento: String? = null,
-    @Json(name = "ja_foi_premium") val jaFoiPremium: Boolean = false
+    @Json(name = "ja_foi_premium") val jaFoiPremium: Boolean = false,
+    @Json(name = "info_dispositivo") val infoDispositivo: UsuarioDispositivoInfo? = null
 )
 
 fun SupabaseUsuario.isManualPremium(): Boolean {
@@ -379,6 +400,22 @@ interface SupabaseApi {
         @Header("Authorization") authHeader: String,
         @Query("email") emailQuery: String,
         @Body body: UsuarioUltimoAcessoPatch
+    ): Response<Unit>
+
+    @PATCH("rest/v1/usuarios")
+    suspend fun patchUsuarioAcessoTelemetria(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") authHeader: String,
+        @Query("email") emailQuery: String,
+        @Body body: UsuarioAcessoTelemetriaPatch
+    ): Response<Unit>
+
+    @PATCH("rest/v1/usuarios")
+    suspend fun patchUsuarioInfoDispositivo(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") authHeader: String,
+        @Query("email") emailQuery: String,
+        @Body body: UsuarioInfoDispositivoPatch
     ): Response<Unit>
 
     @POST("rest/v1/marcas_equipamentos?on_conflict=id")
@@ -915,6 +952,14 @@ interface SupabaseApi {
         @Query("usuario_email") emailFilter: String,
         @Query("order") order: String = "data_timestamp.desc"
     ): Response<List<HistoricoAssinatura>>
+
+    @POST("functions/v1/{functionName}")
+    suspend fun invokeEdgeFunction(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") authHeader: String,
+        @Path("functionName") functionName: String,
+        @Body body: okhttp3.RequestBody
+    ): Response<okhttp3.ResponseBody>
 }
 
 data class ClienteSemDataCriacaoDto(

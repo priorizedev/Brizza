@@ -14,8 +14,8 @@ android {
     applicationId = "com.priorizedev.brizza"
     minSdk = 24
     targetSdk = 36
-    versionCode = 27
-    versionName = "1.27"
+    versionCode = 29
+    versionName = "1.29"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -63,6 +63,7 @@ android {
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
+  ignoreList.add("STRIPE_SECRET_KEY")
 }
 
 // Some unused dependencies are commented out below instead of being removed.

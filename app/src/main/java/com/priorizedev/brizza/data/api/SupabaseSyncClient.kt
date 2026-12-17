@@ -190,7 +190,28 @@ object SupabaseSyncClient {
         }
     }
 
+    enum class JwtSessionStatus {
+        VALID,
+        MISSING_OR_REVOKED,
+        OFFLINE_UNVERIFIED
+    }
+
+    @Volatile
+    var onAuthSessionRequired: (() -> Unit)? = null
+
     fun hasActiveUserJwt(): Boolean = cachedAccessToken.isNotBlank() || cachedRefreshToken.isNotBlank()
+
+    suspend fun checkUserJwtSession(): JwtSessionStatus = withContext(Dispatchers.IO) {
+        if (!hasActiveUserJwt()) return@withContext JwtSessionStatus.MISSING_OR_REVOKED
+        val header = ensureFreshUserJwtHeader()
+        if (header != null) {
+            JwtSessionStatus.VALID
+        } else if (!hasActiveUserJwt()) {
+            JwtSessionStatus.MISSING_OR_REVOKED
+        } else {
+            JwtSessionStatus.OFFLINE_UNVERIFIED
+        }
+    }
 
     private fun isJwtExpiredOrExpiringSoon(token: String, leewaySeconds: Long = 60L): Boolean {
         val clean = token.trim()
@@ -310,9 +331,40 @@ object SupabaseSyncClient {
     private suspend fun <T> executeWithUserJwt(
         apiKey: String,
         allowAnonFallbackOnAuthFailure: Boolean = true,
+        requireUserJwt: Boolean = false,
         call: suspend (authHeader: String) -> retrofit2.Response<T>
     ): retrofit2.Response<T> {
         val anonHeader = "Bearer $apiKey"
+        if (requireUserJwt) {
+            val freshHeader = ensureFreshUserJwtHeader()
+            if (freshHeader.isNullOrBlank()) {
+                if (!hasActiveUserJwt()) {
+                    onAuthSessionRequired?.invoke()
+                }
+                return retrofit2.Response.error(
+                    401,
+                    okhttp3.ResponseBody.create(
+                        "application/json".toMediaTypeOrNull(),
+                        "{\"code\":\"401\",\"message\":\"JWT session required\"}"
+                    )
+                )
+            }
+            var res = call(freshHeader)
+            if (!res.isSuccessful) {
+                val errPreview = peekErrorBody(res)
+                if (isJwtExpiredError(res.code(), errPreview)) {
+                    val refreshed = refreshUserSessionIfNeeded(force = true)
+                    val newHeader = if (refreshed) ensureFreshUserJwtHeader() else null
+                    if (!newHeader.isNullOrBlank() && newHeader != freshHeader) {
+                        res = call(newHeader)
+                    } else if (!hasActiveUserJwt()) {
+                        onAuthSessionRequired?.invoke()
+                    }
+                }
+            }
+            return res
+        }
+
         var authHeader = resolvePreferredAuthHeader(apiKey)
         var res = call(authHeader)
         if (!res.isSuccessful && authHeader != anonHeader) {
@@ -361,10 +413,10 @@ object SupabaseSyncClient {
                     if (errBody.contains("invalid_grant", ignoreCase = true) ||
                         errBody.contains("Already Used", ignoreCase = true) ||
                         errBody.contains("Not Found", ignoreCase = true) ||
-                        errBody.contains("Invalid Refresh Token", ignoreCase = true)
+                        errBody.contains("Invalid Refresh Token", ignoreCase = true) ||
+                        errBody.contains("refresh_token_not_found", ignoreCase = true)
                     ) {
-                        cachedAccessToken = ""
-                        cachedRefreshToken = ""
+                        clearAuthSession()
                     }
                 }
                 false
@@ -432,35 +484,73 @@ object SupabaseSyncClient {
         }
     }
 
-    suspend fun syncAllData(database: AppDatabase): SyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncAllData(
+        database: AppDatabase,
+        loggedInEmail: String? = null,
+        isClientAccount: Boolean? = null
+    ): SyncResult = withContext(Dispatchers.IO) {
         val api = getApi() ?: return@withContext SyncResult.NotConfigured
         val apiKey = getSupabaseKey() ?: return@withContext SyncResult.NotConfigured
         val authHeader = "Bearer $apiKey"
 
         try {
-            val dao = database.appDao()
-            if (hasActiveUserJwt()) {
-                ensureFreshUserJwtHeader()
+            when (checkUserJwtSession()) {
+                JwtSessionStatus.MISSING_OR_REVOKED -> {
+                    onAuthSessionRequired?.invoke()
+                    return@withContext SyncResult.Error("Sessão expirada. Faça login novamente para continuar sincronizando na nuvem.")
+                }
+                JwtSessionStatus.OFFLINE_UNVERIFIED -> {
+                    return@withContext SyncResult.Error("Sem conexão para validar sua sessão. Tente novamente quando estiver online.")
+                }
+                JwtSessionStatus.VALID -> Unit
             }
+            val dao = database.appDao()
             val activeJwtEmail = extractJwtEmail(cachedAccessToken)
+            val cleanLoggedEmail = loggedInEmail?.trim().orEmpty()
             val localAccountEmail = dao.getAllUsuarios().first().firstOrNull()?.email?.trim().orEmpty()
-            val activeSyncEmail = activeJwtEmail.ifBlank { localAccountEmail }
+            val activeSyncEmail = activeJwtEmail.ifBlank { cleanLoggedEmail }.ifBlank { localAccountEmail }
+            val activeLocalUser = if (activeSyncEmail.isNotBlank()) {
+                dao.getAllUsuarios().first().firstOrNull { it.email.equals(activeSyncEmail, ignoreCase = true) }
+            } else {
+                null
+            }
+            val isClientPortalSession = isClientAccount ?: activeLocalUser?.tipoConta.equals("CLIENTE", ignoreCase = true)
+
+            fun belongsToActiveUser(rowEmail: String?): Boolean {
+                val cleanRow = rowEmail?.trim().orEmpty()
+                if (activeSyncEmail.isBlank()) return true
+                return cleanRow.isBlank() || cleanRow.equals(activeSyncEmail, ignoreCase = true)
+            }
 
             // 1. Usuarios: Gerenciado de forma dedicada por syncUsuario() e downloadAllData() 
             // para garantir que plano_manual e status configurados diretamente no Supabase nunca sejam sobrescritos acidentalmente.
 
             // 2. Clientes
-            val clientes = dao.getAllClientes().first()
-                .filter { activeSyncEmail.isBlank() || it.usuarioEmail.isBlank() || it.usuarioEmail.equals(activeSyncEmail, ignoreCase = true) }
-                .map { cli ->
-                    if (activeSyncEmail.isNotBlank() && cli.usuarioEmail != activeSyncEmail) {
-                        val normalized = cli.copy(usuarioEmail = activeSyncEmail)
-                        dao.insertCliente(normalized)
-                        normalized
-                    } else {
-                        cli
-                    }
+            val allLocalClientes = dao.getAllClientes().first()
+            val ownPortalClientes = if (activeSyncEmail.isNotBlank()) {
+                allLocalClientes.filter {
+                    it.acessoAtivo && it.emailAcesso.trim().equals(activeSyncEmail, ignoreCase = true)
                 }
+            } else {
+                emptyList()
+            }
+            val ownPortalClienteIds = ownPortalClientes.map { it.id }.toSet()
+
+            val clientes = if (isClientPortalSession) {
+                ownPortalClientes
+            } else {
+                allLocalClientes
+                    .filter { belongsToActiveUser(it.usuarioEmail) }
+                    .map { cli ->
+                        if (activeSyncEmail.isNotBlank() && cli.usuarioEmail != activeSyncEmail) {
+                            val normalized = cli.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertCliente(normalized)
+                            normalized
+                        } else {
+                            cli
+                        }
+                    }
+            }
             val clienteIds = clientes.map { it.id }.toSet()
             if (clientes.isNotEmpty()) {
                 val (ok, errMsg) = upsertClientesSafely(api, apiKey, clientes)
@@ -469,159 +559,207 @@ object SupabaseSyncClient {
                 }
             }
 
-            // 3. Ambientes
-            val ambientes = dao.getAllAmbientes().first()
-            if (ambientes.isNotEmpty()) {
-                val (ok, errMsg) = upsertAmbientesSafely(api, apiKey, ambientes)
-                if (!ok) {
-                    return@withContext SyncResult.Error("Erro ao sincronizar Ambientes: ${errMsg ?: "falha desconhecida"}")
+            fun belongsToActiveTechClientRow(rowEmail: String?, rowClienteId: String): Boolean {
+                val cleanRow = rowEmail?.trim().orEmpty()
+                if (activeSyncEmail.isBlank()) return true
+                if (cleanRow.equals(activeSyncEmail, ignoreCase = true)) return true
+                if (cleanRow.isBlank()) return rowClienteId.isBlank() || rowClienteId in clienteIds
+                return false
+            }
+
+            // 3. Ambientes (somente técnico)
+            if (!isClientPortalSession) {
+                val ambientes = dao.getAllAmbientes().first()
+                    .filter { belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) }
+                    .map { amb ->
+                        if (activeSyncEmail.isNotBlank() && amb.usuarioEmail != activeSyncEmail) {
+                            val normalized = amb.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertAmbiente(normalized)
+                            normalized
+                        } else {
+                            amb
+                        }
+                    }
+                if (ambientes.isNotEmpty()) {
+                    val (ok, errMsg) = upsertAmbientesSafely(api, apiKey, ambientes)
+                    if (!ok) {
+                        return@withContext SyncResult.Error("Erro ao sincronizar Ambientes: ${errMsg ?: "falha desconhecida"}")
+                    }
                 }
             }
 
-            // 4. Equipamentos (envia fotos pendentes antes de sincronizar)
-            val rawEquipamentos = dao.getAllEquipamentos().first()
-            val equipamentos = rawEquipamentos.map { eq ->
-                var updatedEq = eq
-                var changed = false
-                val currentFotos = updatedEq.getFotos()
-                if (currentFotos.any { it.isNotBlank() && !it.startsWith("http") && !it.startsWith("sim_") }) {
-                    val uploadedFotos = currentFotos.map { path ->
-                        if (path.isNotBlank() && !path.startsWith("http") && !path.startsWith("sim_")) {
-                            val uploaded = uploadEtiquetaEquipamentoImage(null, path)
-                            if (!uploaded.isNullOrBlank()) {
-                                changed = true
-                                uploaded
+            // 4. Equipamentos (somente técnico; envia fotos pendentes antes de sincronizar)
+            if (!isClientPortalSession) {
+                val rawEquipamentos = dao.getAllEquipamentos().first()
+                    .filter { belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) }
+                val equipamentos = rawEquipamentos.map { eq ->
+                    var updatedEq = if (activeSyncEmail.isNotBlank() && eq.usuarioEmail != activeSyncEmail) {
+                        eq.copy(usuarioEmail = activeSyncEmail)
+                    } else {
+                        eq
+                    }
+                    var changed = updatedEq.usuarioEmail != eq.usuarioEmail
+                    val currentFotos = updatedEq.getFotos()
+                    if (currentFotos.any { it.isNotBlank() && !it.startsWith("http") && !it.startsWith("sim_") }) {
+                        val uploadedFotos = currentFotos.map { path ->
+                            if (path.isNotBlank() && !path.startsWith("http") && !path.startsWith("sim_")) {
+                                val uploaded = uploadEtiquetaEquipamentoImage(null, path)
+                                if (!uploaded.isNullOrBlank()) {
+                                    changed = true
+                                    uploaded
+                                } else {
+                                    path
+                                }
                             } else {
                                 path
                             }
-                        } else {
-                            path
+                        }
+                        if (changed) {
+                            updatedEq = updatedEq.withFotos(uploadedFotos)
                         }
                     }
                     if (changed) {
-                        updatedEq = updatedEq.withFotos(uploadedFotos)
                         dao.insertEquipamento(updatedEq)
                     }
+                    updatedEq
                 }
-                updatedEq
-            }
-            if (equipamentos.isNotEmpty()) {
-                val jsonPayload = buildEquipamentosJsonArray(equipamentos, includeEtiquetas = true, includeDataCriacao = true)
-                val body = jsonPayload.toRequestBody("application/json".toMediaTypeOrNull())
-                val res = executeWithUserJwt(apiKey) { hdr -> api.upsertEquipamentos(apiKey, hdr, body) }
-                if (!res.isSuccessful) {
-                    val batchErrMsg = res.errorBody()?.string() ?: res.message()
-                    val missingEtiquetaCols = batchErrMsg.contains("foto_etiqueta_interna") || batchErrMsg.contains("foto_etiqueta_externa")
-                    val missingDataCriacaoCol = batchErrMsg.contains("data_criacao") || batchErrMsg.contains("PGRST204")
-                    Log.w(TAG, "Falha no envio em lote de Equipamentos ($batchErrMsg). Tentando fallback...")
-                    val compatBatchJson = buildEquipamentosJsonArray(
-                        equipamentos,
-                        includeEtiquetas = !missingEtiquetaCols,
-                        includeDataCriacao = !missingDataCriacaoCol
-                    )
-                    val compatBatchRes = executeWithUserJwt(apiKey) { hdr ->
-                        api.upsertEquipamentos(
-                            apiKey,
-                            hdr,
-                            compatBatchJson.toRequestBody("application/json".toMediaTypeOrNull())
+                if (equipamentos.isNotEmpty()) {
+                    val jsonPayload = buildEquipamentosJsonArray(equipamentos, includeEtiquetas = true, includeDataCriacao = true)
+                    val body = jsonPayload.toRequestBody("application/json".toMediaTypeOrNull())
+                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertEquipamentos(apiKey, hdr, body) }
+                    if (!res.isSuccessful) {
+                        val batchErrMsg = res.errorBody()?.string() ?: res.message()
+                        val missingEtiquetaCols = batchErrMsg.contains("foto_etiqueta_interna") || batchErrMsg.contains("foto_etiqueta_externa")
+                        val missingDataCriacaoCol = batchErrMsg.contains("data_criacao") || batchErrMsg.contains("PGRST204")
+                        Log.w(TAG, "Falha no envio em lote de Equipamentos ($batchErrMsg). Tentando fallback...")
+                        val compatBatchJson = buildEquipamentosJsonArray(
+                            equipamentos,
+                            includeEtiquetas = !missingEtiquetaCols,
+                            includeDataCriacao = !missingDataCriacaoCol
                         )
-                    }
-                    if (!compatBatchRes.isSuccessful) {
-                        var singleError: String? = null
-                        for (eq in equipamentos) {
-                            val singleJson = buildEquipamentosJsonArray(
-                                listOf(eq),
-                                includeEtiquetas = !missingEtiquetaCols,
-                                includeDataCriacao = !missingDataCriacaoCol
+                        val compatBatchRes = executeWithUserJwt(apiKey) { hdr ->
+                            api.upsertEquipamentos(
+                                apiKey,
+                                hdr,
+                                compatBatchJson.toRequestBody("application/json".toMediaTypeOrNull())
                             )
-                            val singleBody = singleJson.toRequestBody("application/json".toMediaTypeOrNull())
-                            var singleRes = executeWithUserJwt(apiKey) { hdr -> api.upsertEquipamentos(apiKey, hdr, singleBody) }
-                            if (!singleRes.isSuccessful && !missingDataCriacaoCol) {
-                                val fallbackSingleJson = buildEquipamentosJsonArray(
+                        }
+                        if (!compatBatchRes.isSuccessful) {
+                            var singleError: String? = null
+                            for (eq in equipamentos) {
+                                val singleJson = buildEquipamentosJsonArray(
                                     listOf(eq),
-                                    includeEtiquetas = false,
-                                    includeDataCriacao = false
+                                    includeEtiquetas = !missingEtiquetaCols,
+                                    includeDataCriacao = !missingDataCriacaoCol
                                 )
-                                singleRes = executeWithUserJwt(apiKey) { hdr ->
-                                    api.upsertEquipamentos(
-                                        apiKey,
-                                        hdr,
-                                        fallbackSingleJson.toRequestBody("application/json".toMediaTypeOrNull())
+                                val singleBody = singleJson.toRequestBody("application/json".toMediaTypeOrNull())
+                                var singleRes = executeWithUserJwt(apiKey) { hdr -> api.upsertEquipamentos(apiKey, hdr, singleBody) }
+                                if (!singleRes.isSuccessful && !missingDataCriacaoCol) {
+                                    val fallbackSingleJson = buildEquipamentosJsonArray(
+                                        listOf(eq),
+                                        includeEtiquetas = false,
+                                        includeDataCriacao = false
                                     )
+                                    singleRes = executeWithUserJwt(apiKey) { hdr ->
+                                        api.upsertEquipamentos(
+                                            apiKey,
+                                            hdr,
+                                            fallbackSingleJson.toRequestBody("application/json".toMediaTypeOrNull())
+                                        )
+                                    }
+                                }
+                                if (!singleRes.isSuccessful) {
+                                    singleError = singleRes.errorBody()?.string() ?: singleRes.message()
+                                    Log.e(TAG, "Erro ao enviar equipamento individualmente (id=${eq.id}): $singleError")
+                                    break
                                 }
                             }
-                            if (!singleRes.isSuccessful) {
-                                singleError = singleRes.errorBody()?.string() ?: singleRes.message()
-                                Log.e(TAG, "Erro ao enviar equipamento individualmente (id=${eq.id}): $singleError")
-                                break
+                            if (singleError != null) {
+                                return@withContext SyncResult.Error("Erro ao sincronizar Equipamentos: $singleError")
                             }
                         }
-                        if (singleError != null) {
-                            return@withContext SyncResult.Error("Erro ao sincronizar Equipamentos: $singleError")
-                        }
                     }
                 }
             }
 
-            // 5. Tecnicos
-            val tecnicos = dao.getAllTecnicos().first()
-            if (tecnicos.isNotEmpty()) {
-                val res = executeWithUserJwt(apiKey) { hdr -> api.upsertTecnicos(apiKey, hdr, tecnicos) }
-                if (!res.isSuccessful) {
-                    val errMsg = res.errorBody()?.string() ?: res.message()
-                    return@withContext SyncResult.Error("Erro ao sincronizar Tecnicos: $errMsg")
-                }
-            }
-
-            // 6. Ordens de Serviço (garante compressão JPEG 75% e upload de fotos locais pendentes antes de sincronizar)
-            val rawOrdens = dao.getAllOrdensServico().first()
-                .filter { activeSyncEmail.isBlank() || it.usuarioEmail.isBlank() || it.usuarioEmail.equals(activeSyncEmail, ignoreCase = true) }
-            val ordens = rawOrdens.map { os ->
-                val osWithEmail = if (activeSyncEmail.isNotBlank() && os.usuarioEmail != activeSyncEmail) {
-                    os.copy(usuarioEmail = activeSyncEmail)
-                } else {
-                    os
-                }
-                val currentFotos = osWithEmail.getFotos()
-                if (currentFotos.any { it.isNotBlank() && !it.startsWith("http") && !it.startsWith("sim_") }) {
-                    val uploadedFotos = currentFotos.map { path ->
-                        if (path.isNotBlank() && !path.startsWith("http") && !path.startsWith("sim_")) {
-                            uploadImage(null, path, folder = "ordens") ?: path
+            // 5. Tecnicos (somente técnico)
+            if (!isClientPortalSession) {
+                val tecnicos = dao.getAllTecnicos().first()
+                    .filter { belongsToActiveUser(it.usuarioEmail) }
+                    .map { tec ->
+                        if (activeSyncEmail.isNotBlank() && tec.usuarioEmail != activeSyncEmail) {
+                            val normalized = tec.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertTecnico(normalized)
+                            normalized
                         } else {
-                            path
+                            tec
                         }
                     }
-                    val updatedOs = osWithEmail.withFotos(uploadedFotos)
-                    if (updatedOs.fotos != os.fotos || updatedOs.usuarioEmail != os.usuarioEmail) {
-                        dao.insertOrdemServico(updatedOs)
+                if (tecnicos.isNotEmpty()) {
+                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertTecnicos(apiKey, hdr, tecnicos) }
+                    if (!res.isSuccessful) {
+                        val errMsg = res.errorBody()?.string() ?: res.message()
+                        return@withContext SyncResult.Error("Erro ao sincronizar Tecnicos: $errMsg")
                     }
-                    updatedOs
-                } else {
-                    if (osWithEmail.usuarioEmail != os.usuarioEmail) {
-                        dao.insertOrdemServico(osWithEmail)
-                    }
-                    osWithEmail
-                }
-            }
-            if (ordens.isNotEmpty()) {
-                val res = executeWithUserJwt(apiKey) { hdr -> api.upsertOrdensServico(apiKey, hdr, ordens) }
-                if (!res.isSuccessful) {
-                    val errMsg = res.errorBody()?.string() ?: res.message()
-                    return@withContext SyncResult.Error("Erro ao sincronizar Ordens de Serviço: $errMsg")
                 }
             }
 
-            // 7 & 8. PMOC Reports e PMOC Equipamentos (tabelas com RLS via JWT do usuário autenticado, igual laudos_tecnicos)
-            run {
+            // 6. Ordens de Serviço (somente técnico; garante compressão JPEG 75% e upload de fotos locais pendentes antes de sincronizar)
+            if (!isClientPortalSession) {
+                val rawOrdens = dao.getAllOrdensServico().first()
+                    .filter { belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) }
+                val ordens = rawOrdens.map { os ->
+                    val osWithEmail = if (activeSyncEmail.isNotBlank() && os.usuarioEmail != activeSyncEmail) {
+                        os.copy(usuarioEmail = activeSyncEmail)
+                    } else {
+                        os
+                    }
+                    val currentFotos = osWithEmail.getFotos()
+                    if (currentFotos.any { it.isNotBlank() && !it.startsWith("http") && !it.startsWith("sim_") }) {
+                        val uploadedFotos = currentFotos.map { path ->
+                            if (path.isNotBlank() && !path.startsWith("http") && !path.startsWith("sim_")) {
+                                uploadImage(null, path, folder = "ordens") ?: path
+                            } else {
+                                path
+                            }
+                        }
+                        val updatedOs = osWithEmail.withFotos(uploadedFotos)
+                        if (updatedOs.fotos != os.fotos || updatedOs.usuarioEmail != os.usuarioEmail) {
+                            dao.insertOrdemServico(updatedOs)
+                        }
+                        updatedOs
+                    } else {
+                        if (osWithEmail.usuarioEmail != os.usuarioEmail) {
+                            dao.insertOrdemServico(osWithEmail)
+                        }
+                        osWithEmail
+                    }
+                }
+                if (ordens.isNotEmpty()) {
+                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertOrdensServico(apiKey, hdr, ordens) }
+                    if (!res.isSuccessful) {
+                        val errMsg = res.errorBody()?.string() ?: res.message()
+                        return@withContext SyncResult.Error("Erro ao sincronizar Ordens de Serviço: $errMsg")
+                    }
+                }
+            }
+
+            // 7 & 8. PMOC Reports e PMOC Equipamentos (somente técnico; tabelas com RLS via JWT do usuário autenticado)
+            if (!isClientPortalSession) run {
                 var pmocUserAuth = ensureFreshUserJwtHeader()
                 val jwtEmail = extractJwtEmail(cachedAccessToken)
                 val ownerEmail = jwtEmail.ifBlank { activeSyncEmail }
 
                 val pmocs = dao.getAllPmocReports().first().filter { p ->
-                    ownerEmail.isBlank() || p.usuarioEmail.isBlank() || p.usuarioEmail.equals(ownerEmail, ignoreCase = true)
+                    ownerEmail.isBlank() ||
+                        p.usuarioEmail.equals(ownerEmail, ignoreCase = true) ||
+                        (p.usuarioEmail.isBlank() && (p.clienteId.isBlank() || p.clienteId in clienteIds))
                 }
+                val syncedPmocIds = pmocs.map { it.id }.toSet()
                 val pmocEquipamentos = dao.getAllPmocEquipamentos().first().filter { pe ->
-                    ownerEmail.isBlank() || pe.usuarioEmail.isBlank() || pe.usuarioEmail.equals(ownerEmail, ignoreCase = true)
+                    ownerEmail.isBlank() ||
+                        pe.usuarioEmail.equals(ownerEmail, ignoreCase = true) ||
+                        (pe.usuarioEmail.isBlank() && pe.pmocId in syncedPmocIds)
                 }
 
                 if (pmocs.isNotEmpty() || pmocEquipamentos.isNotEmpty()) {
@@ -738,51 +876,109 @@ object SupabaseSyncClient {
                 }
             }
 
-            // 9. Marcas de Equipamentos
-            val marcas = dao.getAllMarcasEquipamentosRaw().first()
-            val marcasToSync = marcas.filter { !it.usuarioEmail.isNullOrBlank() }
-            if (marcasToSync.isNotEmpty()) {
-                val res = executeWithUserJwt(apiKey) { hdr -> api.upsertMarcasEquipamentos(apiKey, hdr, marcasToSync) }
-                if (!res.isSuccessful) {
-                    val errMsg = res.errorBody()?.string() ?: res.message()
-                    return@withContext SyncResult.Error("Erro ao sincronizar Marcas: $errMsg")
-                }
-            }
-
-            // 10. Peças
-            val pecas = dao.getAllPecas().first()
-            if (pecas.isNotEmpty()) {
-                val res = executeWithUserJwt(apiKey) { hdr -> api.upsertPecas(apiKey, hdr, pecas) }
-                if (!res.isSuccessful) {
-                    val errMsg = res.errorBody()?.string() ?: res.message()
-                    return@withContext SyncResult.Error("Erro ao sincronizar Peças: $errMsg")
-                }
-            }
-
-            // 11. Programas Preventivos
-            try {
-                val programas = dao.getAllProgramasPreventivos().first()
-                if (programas.isNotEmpty()) {
-                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertProgramasPreventivos(apiKey, hdr, programas) }
+            // 9. Marcas de Equipamentos (somente marcas customizadas do próprio técnico)
+            if (!isClientPortalSession) {
+                val marcas = dao.getAllMarcasEquipamentosRaw().first()
+                val marcasToSync = marcas
+                    .filter {
+                        !it.usuarioEmail.isNullOrBlank() &&
+                            (activeSyncEmail.isBlank() || it.usuarioEmail.equals(activeSyncEmail, ignoreCase = true))
+                    }
+                    .map { marca ->
+                        if (activeSyncEmail.isNotBlank() && marca.usuarioEmail != activeSyncEmail) {
+                            val normalized = marca.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertMarcaEquipamento(normalized)
+                            normalized
+                        } else {
+                            marca
+                        }
+                    }
+                if (marcasToSync.isNotEmpty()) {
+                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertMarcasEquipamentos(apiKey, hdr, marcasToSync) }
                     if (!res.isSuccessful) {
                         val errMsg = res.errorBody()?.string() ?: res.message()
-                        Log.e(TAG, "Erro ao sincronizar Programas Preventivos: $errMsg")
-                        if (errMsg.contains("42P01") || errMsg.contains("relation") || errMsg.contains("not found")) {
-                            return@withContext SyncResult.Error("Erro ao sincronizar Programas: A tabela 'programas_preventivos' não foi encontrada no seu Supabase. Por favor, copie e execute a query desta tabela presente em 'supabase_setup.sql' no SQL Editor do Supabase.")
-                        }
-                        return@withContext SyncResult.Error("Erro ao sincronizar Programas Preventivos: $errMsg")
+                        return@withContext SyncResult.Error("Erro ao sincronizar Marcas: $errMsg")
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception ao sincronizar Programas Preventivos", e)
-                return@withContext SyncResult.Error("Erro ao sincronizar Programas Preventivos: ${e.localizedMessage}")
+            }
+
+            // 10. Peças (somente técnico)
+            if (!isClientPortalSession) {
+                val pecas = dao.getAllPecas().first()
+                    .filter { belongsToActiveUser(it.usuarioEmail) }
+                    .map { peca ->
+                        if (activeSyncEmail.isNotBlank() && peca.usuarioEmail != activeSyncEmail) {
+                            val normalized = peca.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertPeca(normalized)
+                            normalized
+                        } else {
+                            peca
+                        }
+                    }
+                if (pecas.isNotEmpty()) {
+                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertPecas(apiKey, hdr, pecas) }
+                    if (!res.isSuccessful) {
+                        val errMsg = res.errorBody()?.string() ?: res.message()
+                        return@withContext SyncResult.Error("Erro ao sincronizar Peças: $errMsg")
+                    }
+                }
+            }
+
+            // 11. Programas Preventivos (somente técnico)
+            if (!isClientPortalSession) {
+                try {
+                    val programas = dao.getAllProgramasPreventivos().first()
+                        .filter { belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) }
+                        .map { prog ->
+                            if (activeSyncEmail.isNotBlank() && prog.usuarioEmail != activeSyncEmail) {
+                                val normalized = prog.copy(usuarioEmail = activeSyncEmail)
+                                dao.insertProgramaPreventivo(normalized)
+                                normalized
+                            } else {
+                                prog
+                            }
+                        }
+                    if (programas.isNotEmpty()) {
+                        val res = executeWithUserJwt(apiKey) { hdr -> api.upsertProgramasPreventivos(apiKey, hdr, programas) }
+                        if (!res.isSuccessful) {
+                            val errMsg = res.errorBody()?.string() ?: res.message()
+                            Log.e(TAG, "Erro ao sincronizar Programas Preventivos: $errMsg")
+                            if (errMsg.contains("42P01") || errMsg.contains("relation") || errMsg.contains("not found")) {
+                                return@withContext SyncResult.Error("Erro ao sincronizar Programas: A tabela 'programas_preventivos' não foi encontrada no seu Supabase. Por favor, copie e execute a query desta tabela presente em 'supabase_setup.sql' no SQL Editor do Supabase.")
+                            }
+                            return@withContext SyncResult.Error("Erro ao sincronizar Programas Preventivos: $errMsg")
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception ao sincronizar Programas Preventivos", e)
+                    return@withContext SyncResult.Error("Erro ao sincronizar Programas Preventivos: ${e.localizedMessage}")
+                }
             }
 
             // 12. Orçamentos
             try {
-                val orcamentos = dao.getAllOrcamentos().first()
-                val regularOrcamentos = orcamentos.filter { it.clienteId.isNotBlank() && it.clienteId in clienteIds }
-                val avulsoOrcamentos = orcamentos.filter { it.clienteId.isBlank() }
+                val allOrcamentos = dao.getAllOrcamentos().first()
+                val scopedOrcamentos = if (isClientPortalSession) {
+                    allOrcamentos.filter { it.clienteId.isNotBlank() && it.clienteId in ownPortalClienteIds }
+                } else {
+                    allOrcamentos
+                        .filter { belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) }
+                        .map { orc ->
+                            if (activeSyncEmail.isNotBlank() && orc.usuarioEmail != activeSyncEmail) {
+                                val normalized = orc.copy(usuarioEmail = activeSyncEmail)
+                                dao.insertOrcamento(normalized)
+                                normalized
+                            } else {
+                                orc
+                            }
+                        }
+                }
+                val regularOrcamentos = scopedOrcamentos.filter { it.clienteId.isNotBlank() && it.clienteId in clienteIds }
+                val avulsoOrcamentos = if (isClientPortalSession) {
+                    emptyList()
+                } else {
+                    scopedOrcamentos.filter { it.clienteId.isBlank() }
+                }
 
                 fun toDto(o: Orcamento) = OrcamentoDto(
                     id = o.id,
@@ -826,53 +1022,89 @@ object SupabaseSyncClient {
                 return@withContext SyncResult.Error("Erro ao sincronizar Orçamentos: ${e.localizedMessage}")
             }
 
-            // 13. Serviços Realizados
-            try {
-                val activeEmail = dao.getAllUsuarios().first().firstOrNull()?.email.orEmpty()
-                val servicos = dao.getAllServicosRealizados().first()
-                if (servicos.isNotEmpty()) {
-                    val normalized = servicos.map {
-                        if (it.usuarioEmail.isBlank() && activeEmail.isNotBlank()) it.copy(usuarioEmail = activeEmail) else it
+            // 13. Serviços Realizados (somente técnico)
+            if (!isClientPortalSession) {
+                try {
+                    val servicos = dao.getAllServicosRealizados().first()
+                        .filter { belongsToActiveUser(it.usuarioEmail) }
+                        .map { serv ->
+                            if (activeSyncEmail.isNotBlank() && serv.usuarioEmail != activeSyncEmail) {
+                                val normalized = serv.copy(usuarioEmail = activeSyncEmail)
+                                dao.insertServicoRealizado(normalized)
+                                normalized
+                            } else {
+                                serv
+                            }
+                        }
+                    if (servicos.isNotEmpty()) {
+                        val res = executeWithUserJwt(apiKey) { hdr -> api.upsertServicosRealizados(apiKey, hdr, servicos) }
+                        if (!res.isSuccessful) {
+                            val errMsg = res.errorBody()?.string() ?: res.message()
+                            Log.e(TAG, "Erro ao sincronizar Serviços Realizados: $errMsg")
+                        }
                     }
-                    val res = executeWithUserJwt(apiKey) { hdr -> api.upsertServicosRealizados(apiKey, hdr, normalized) }
-                    if (!res.isSuccessful) {
-                        val errMsg = res.errorBody()?.string() ?: res.message()
-                        Log.e(TAG, "Erro ao sincronizar Serviços Realizados: $errMsg")
-                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception ao sincronizar Serviços Realizados", e)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception ao sincronizar Serviços Realizados", e)
             }
 
-            // 14. Dias Bloqueados
-            try {
-                val diasBloqueados = dao.getAllDiasBloqueados().first()
-                if (diasBloqueados.isNotEmpty()) {
-                    val diasIso = diasBloqueados.map { it.copy(data = toIsoDate(it.data)) }
-                    var res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data,usuario_email", body = diasIso) }
-                    if (!res.isSuccessful) {
-                        res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data", body = diasIso) }
+            // 14. Dias Bloqueados (somente técnico)
+            if (!isClientPortalSession) {
+                try {
+                    val diasBloqueados = dao.getAllDiasBloqueados().first()
+                        .filter { belongsToActiveUser(it.usuarioEmail) }
+                        .map { dia ->
+                            if (activeSyncEmail.isNotBlank() && dia.usuarioEmail != activeSyncEmail) {
+                                dia.copy(usuarioEmail = activeSyncEmail)
+                            } else {
+                                dia
+                            }
+                        }
+                    if (diasBloqueados.isNotEmpty()) {
+                        val diasIso = diasBloqueados.map { it.copy(data = toIsoDate(it.data)) }
+                        var res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data,usuario_email", body = diasIso) }
+                        if (!res.isSuccessful) {
+                            res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data", body = diasIso) }
+                        }
+                        if (!res.isSuccessful) {
+                            res = executeWithUserJwt(apiKey) { hdr -> api.insertDiasBloqueadosPlain(apiKey, hdr, body = diasIso) }
+                        }
+                        if (!res.isSuccessful) {
+                            // Fallback com formato BR caso a coluna seja VARCHAR
+                            res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data,usuario_email", body = diasBloqueados) }
+                        }
+                        if (!res.isSuccessful) {
+                            val errMsg = res.errorBody()?.string() ?: res.message()
+                            Log.e(TAG, "Erro ao sincronizar Dias Bloqueados: $errMsg")
+                        }
                     }
-                    if (!res.isSuccessful) {
-                        res = executeWithUserJwt(apiKey) { hdr -> api.insertDiasBloqueadosPlain(apiKey, hdr, body = diasIso) }
-                    }
-                    if (!res.isSuccessful) {
-                        // Fallback com formato BR caso a coluna seja VARCHAR
-                        res = executeWithUserJwt(apiKey) { hdr -> api.upsertDiasBloqueados(apiKey, hdr, onConflict = "data,usuario_email", body = diasBloqueados) }
-                    }
-                    if (!res.isSuccessful) {
-                        val errMsg = res.errorBody()?.string() ?: res.message()
-                        Log.e(TAG, "Erro ao sincronizar Dias Bloqueados: $errMsg")
-                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception ao sincronizar Dias Bloqueados", e)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception ao sincronizar Dias Bloqueados", e)
             }
 
             // 15. Chamados de Clientes (Solicitações)
             try {
                 val chamados = dao.getAllChamadosClientes().first()
-                val validChamados = chamados.filter { it.clienteId in clienteIds && it.clienteId != "cliente_direto" }
+                val validChamados = if (isClientPortalSession) {
+                    chamados.filter { it.clienteId in ownPortalClienteIds && it.clienteId != "cliente_direto" }
+                } else {
+                    chamados
+                        .filter {
+                            belongsToActiveTechClientRow(it.usuarioEmail, it.clienteId) &&
+                                it.clienteId in clienteIds &&
+                                it.clienteId != "cliente_direto"
+                        }
+                        .map { ch ->
+                            if (activeSyncEmail.isNotBlank() && ch.usuarioEmail != activeSyncEmail) {
+                                val normalized = ch.copy(usuarioEmail = activeSyncEmail)
+                                dao.insertChamadoCliente(normalized)
+                                normalized
+                            } else {
+                                ch
+                            }
+                        }
+                }
                 if (validChamados.isNotEmpty()) {
                     val res = executeWithUserJwt(apiKey) { hdr -> api.upsertChamadosClientes(apiKey, hdr, validChamados) }
                     if (!res.isSuccessful) {
@@ -892,6 +1124,16 @@ object SupabaseSyncClient {
             // 16. Relatórios de Erros (Suporte & Diagnóstico)
             try {
                 val relatorios = dao.getAllRelatoriosErros().first()
+                    .filter { belongsToActiveUser(it.usuarioEmail) }
+                    .map { rel ->
+                        if (activeSyncEmail.isNotBlank() && rel.usuarioEmail != activeSyncEmail) {
+                            val normalized = rel.copy(usuarioEmail = activeSyncEmail)
+                            dao.insertRelatorioErro(normalized)
+                            normalized
+                        } else {
+                            rel
+                        }
+                    }
                 if (relatorios.isNotEmpty()) {
                     val res = executeWithUserJwt(apiKey) { hdr -> api.upsertRelatoriosErros(apiKey, hdr, relatorios) }
                     if (!res.isSuccessful) {
@@ -903,63 +1145,74 @@ object SupabaseSyncClient {
                 Log.e(TAG, "Exception ao sincronizar Relatórios de Erros", e)
             }
 
-            // 17. Laudos Técnicos (tabela laudos_tecnicos com RLS via JWT do usuário autenticado)
-            try {
-                var userAuth = ensureFreshUserJwtHeader()
-                val jwtEmail = extractJwtEmail(cachedAccessToken)
-                val ownerEmail = jwtEmail.ifBlank { activeSyncEmail }
-                val laudos = dao.getAllLaudos().first().filter { l ->
-                    ownerEmail.isBlank() || l.usuarioEmail.isBlank() || l.usuarioEmail.equals(ownerEmail, ignoreCase = true)
-                }
-                if (laudos.isNotEmpty()) {
-                    if (userAuth == null) {
-                        Log.w(TAG, "Sessão JWT do usuário ausente ao sincronizar laudos_tecnicos (RLS requer login com e-mail/senha).")
-                    } else {
-                        val normalizedLaudos = laudos.map { l ->
-                            if (ownerEmail.isNotBlank() && l.usuarioEmail != ownerEmail) {
-                                val fixed = l.copy(usuarioEmail = ownerEmail)
-                                dao.insertLaudo(fixed)
-                                fixed
-                            } else {
-                                l
+            // 17. Laudos Técnicos (somente técnico; tabela laudos_tecnicos com RLS via JWT do usuário autenticado)
+            if (!isClientPortalSession) {
+                try {
+                    var userAuth = ensureFreshUserJwtHeader()
+                    val jwtEmail = extractJwtEmail(cachedAccessToken)
+                    val ownerEmail = jwtEmail.ifBlank { activeSyncEmail }
+                    val laudos = dao.getAllLaudos().first().filter { l ->
+                        ownerEmail.isBlank() ||
+                            l.usuarioEmail.equals(ownerEmail, ignoreCase = true) ||
+                            (l.usuarioEmail.isBlank() && (l.clienteId.isBlank() || l.clienteId in clienteIds))
+                    }
+                    if (laudos.isNotEmpty()) {
+                        if (userAuth == null) {
+                            Log.w(TAG, "Sessão JWT do usuário ausente ao sincronizar laudos_tecnicos (RLS requer login com e-mail/senha).")
+                        } else {
+                            val normalizedLaudos = laudos.map { l ->
+                                if (ownerEmail.isNotBlank() && l.usuarioEmail != ownerEmail) {
+                                    val fixed = l.copy(usuarioEmail = ownerEmail)
+                                    dao.insertLaudo(fixed)
+                                    fixed
+                                } else {
+                                    l
+                                }
                             }
-                        }
-                        var res = api.upsertLaudosTecnicos(apiKey, userAuth, normalizedLaudos)
-                        if (!res.isSuccessful && (res.code() == 401 || res.code() == 403) && refreshUserSessionIfNeeded()) {
-                            userAuth = ensureFreshUserJwtHeader() ?: getUserAuthHeader(apiKey)
-                            val refreshedEmail = extractJwtEmail(cachedAccessToken).ifBlank { ownerEmail }
-                            val refreshedLaudos = normalizedLaudos.map { l ->
-                                if (refreshedEmail.isNotBlank() && l.usuarioEmail != refreshedEmail) l.copy(usuarioEmail = refreshedEmail) else l
+                            var res = api.upsertLaudosTecnicos(apiKey, userAuth, normalizedLaudos)
+                            if (!res.isSuccessful && (res.code() == 401 || res.code() == 403) && refreshUserSessionIfNeeded()) {
+                                userAuth = ensureFreshUserJwtHeader() ?: getUserAuthHeader(apiKey)
+                                val refreshedEmail = extractJwtEmail(cachedAccessToken).ifBlank { ownerEmail }
+                                val refreshedLaudos = normalizedLaudos.map { l ->
+                                    if (refreshedEmail.isNotBlank() && l.usuarioEmail != refreshedEmail) l.copy(usuarioEmail = refreshedEmail) else l
+                                }
+                                res = api.upsertLaudosTecnicos(apiKey, userAuth, refreshedLaudos)
                             }
-                            res = api.upsertLaudosTecnicos(apiKey, userAuth, refreshedLaudos)
-                        }
-                        if (!res.isSuccessful) {
-                            val errMsg = res.errorBody()?.string() ?: res.message()
-                            if (res.code() == 403 || res.code() == 401 || errMsg.contains("42501")) {
-                                Log.w(TAG, "Lote de Laudos Técnicos falhou (${res.code()}), tentando fallback individual com reenvio de cliente/OS...")
-                                var lastFailure: String? = null
-                                for (laudo in normalizedLaudos) {
-                                    val (singleOk, singleErr) = syncLaudoTecnico(laudo, database)
-                                    if (!singleOk) {
-                                        lastFailure = singleErr ?: errMsg
+                            if (!res.isSuccessful) {
+                                val errMsg = res.errorBody()?.string() ?: res.message()
+                                if (res.code() == 403 || res.code() == 401 || errMsg.contains("42501")) {
+                                    Log.w(TAG, "Lote de Laudos Técnicos falhou (${res.code()}), tentando fallback individual com reenvio de cliente/OS...")
+                                    var lastFailure: String? = null
+                                    for (laudo in normalizedLaudos) {
+                                        val (singleOk, singleErr) = syncLaudoTecnico(laudo, database)
+                                        if (!singleOk) {
+                                            lastFailure = singleErr ?: errMsg
+                                        }
                                     }
+                                    if (lastFailure != null) {
+                                        Log.e(TAG, "Erro ao sincronizar Laudos Técnicos após fallback: $lastFailure")
+                                        return@withContext SyncResult.Error("Erro ao sincronizar Laudos Técnicos (${res.code()}): $lastFailure")
+                                    }
+                                } else {
+                                    Log.e(TAG, "Erro ao sincronizar lote de Laudos Técnicos: ${res.code()} - $errMsg")
+                                    return@withContext SyncResult.Error("Erro ao sincronizar Laudos Técnicos (${res.code()}): $errMsg")
                                 }
-                                if (lastFailure != null) {
-                                    Log.e(TAG, "Erro ao sincronizar Laudos Técnicos após fallback: $lastFailure")
-                                    return@withContext SyncResult.Error("Erro ao sincronizar Laudos Técnicos (${res.code()}): $lastFailure")
-                                }
-                            } else {
-                                Log.e(TAG, "Erro ao sincronizar lote de Laudos Técnicos: ${res.code()} - $errMsg")
-                                return@withContext SyncResult.Error("Erro ao sincronizar Laudos Técnicos (${res.code()}): $errMsg")
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception ao sincronizar Laudos Técnicos", e)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Exception ao sincronizar Laudos Técnicos", e)
             }
 
             Log.i(TAG, "Sincronização offline-first concluída com sucesso com o Supabase!")
+            if (activeSyncEmail.isNotBlank() && !isClientPortalSession) {
+                try {
+                    updateUsuarioUltimaSincronizacao(activeSyncEmail)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Aviso ao registrar ultima_sincronizacao em info_dispositivo: ${e.message}")
+                }
+            }
             SyncResult.Success
         } catch (e: Exception) {
             Log.e(TAG, "Exception durante a sincronização com o Supabase", e)
@@ -978,6 +1231,16 @@ object SupabaseSyncClient {
         val filter = "eq.$email"
 
         try {
+            when (checkUserJwtSession()) {
+                JwtSessionStatus.MISSING_OR_REVOKED -> {
+                    onAuthSessionRequired?.invoke()
+                    return@withContext SyncResult.Error("Sessão expirada. Faça login novamente para continuar sincronizando na nuvem.")
+                }
+                JwtSessionStatus.OFFLINE_UNVERIFIED -> {
+                    return@withContext SyncResult.Error("Sem conexão para validar sua sessão. Tente novamente quando estiver online.")
+                }
+                JwtSessionStatus.VALID -> Unit
+            }
             val dao = database.appDao()
             Log.i(TAG, "Iniciando download completo de dados para: $email")
 
@@ -1272,10 +1535,15 @@ object SupabaseSyncClient {
                     diasResponse = executeWithUserJwt(apiKey) { hdr -> api.getAllDiasBloqueadosNoFilter(apiKey, hdr) }
                 }
                 if (diasResponse.isSuccessful) {
-                    diasResponse.body()?.forEach { dia ->
-                        val normalized = dia.copy(data = normalizeDateToBr(dia.data))
-                        dao.insertDiaBloqueado(normalized)
-                    }
+                    diasResponse.body()
+                        ?.filter { it.usuarioEmail.isBlank() || it.usuarioEmail.equals(email, ignoreCase = true) }
+                        ?.forEach { dia ->
+                            val normalized = dia.copy(
+                                data = normalizeDateToBr(dia.data),
+                                usuarioEmail = dia.usuarioEmail.ifBlank { email }
+                            )
+                            dao.insertDiaBloqueado(normalized)
+                        }
                 } else {
                     val errMsg = diasResponse.errorBody()?.string() ?: diasResponse.message()
                     Log.e(TAG, "Erro ao baixar Dias Bloqueados: $errMsg")
@@ -1553,15 +1821,22 @@ object SupabaseSyncClient {
         if (clean.isBlank()) return@withContext null
         val api = getApi() ?: return@withContext null
         val apiKey = getSupabaseKey() ?: return@withContext null
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            if (!hasActiveUserJwt()) onAuthSessionRequired?.invoke()
+            return@withContext null
+        }
         try {
-            val res = executeWithUserJwt(apiKey) { hdr -> api.getUsuarioByEmail(apiKey, hdr, "eq.$clean") }
-            if (res.isSuccessful && !res.body().isNullOrEmpty()) {
-                return@withContext res.body()?.firstOrNull()
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.getUsuarioByEmail(apiKey, hdr, "eq.$clean") }
+            val fetched = if (res.isSuccessful && !res.body().isNullOrEmpty()) {
+                res.body()?.firstOrNull()
+            } else {
+                val ilikeRes = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.getUsuarioByEmail(apiKey, hdr, "ilike.$clean") }
+                if (ilikeRes.isSuccessful) ilikeRes.body()?.firstOrNull() else null
             }
-            val ilikeRes = executeWithUserJwt(apiKey) { hdr -> api.getUsuarioByEmail(apiKey, hdr, "ilike.$clean") }
-            if (ilikeRes.isSuccessful) {
-                ilikeRes.body()?.firstOrNull()
-            } else null
+            if (fetched != null) {
+                reconcileRemoteDeviceTelemetry(fetched.email, fetched.infoDispositivo)
+            }
+            fetched
         } catch (e: Exception) {
             Log.e(TAG, "Erro fetchUsuarioByEmail supabase: ${e.message}", e)
             null
@@ -1834,6 +2109,10 @@ object SupabaseSyncClient {
     ): Boolean = withContext(Dispatchers.IO) {
         val api = getApi() ?: return@withContext false
         val apiKey = getSupabaseKey() ?: return@withContext false
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            if (!hasActiveUserJwt()) onAuthSessionRequired?.invoke()
+            return@withContext false
+        }
         try {
             // SEGURANÇA: Se no Supabase já existir plano_manual ou premium_ativo = true,
             // o app NUNCA rebaixa para FREE acidentalmente a menos que allowPlanDowngrade = true
@@ -1890,9 +2169,9 @@ object SupabaseSyncClient {
 
             val supabaseDto = finalUser.toSupabaseUsuario()
             val res = if (remoteUser != null) {
-                executeWithUserJwt(apiKey) { hdr -> api.patchUsuario(apiKey, hdr, "eq.${remoteUser.email}", supabaseDto) }
+                executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.patchUsuario(apiKey, hdr, "eq.${remoteUser.email}", supabaseDto) }
             } else {
-                executeWithUserJwt(apiKey) { hdr -> api.upsertUsuarios(apiKey, hdr, listOf(supabaseDto)) }
+                executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.upsertUsuarios(apiKey, hdr, listOf(supabaseDto)) }
             }
             if (res.isSuccessful) {
                 Log.i(TAG, "Perfil de usuário ${usuario.email} sincronizado na tabela 'usuarios' com sucesso!")
@@ -1907,13 +2186,13 @@ object SupabaseSyncClient {
                     errorBody.contains("column")
                 ) {
                     val stripeList = listOf(finalUser.toSupabaseUsuarioStripe())
-                    val resStripe = executeWithUserJwt(apiKey) { hdr -> api.upsertUsuariosStripe(apiKey, hdr, stripeList) }
+                    val resStripe = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.upsertUsuariosStripe(apiKey, hdr, stripeList) }
                     if (resStripe.isSuccessful) {
                         Log.i(TAG, "Perfil de usuário ${usuario.email} (Stripe) sincronizado com sucesso!")
                         true
                     } else {
                         val coreList = listOf(finalUser.toSupabaseUsuarioCore())
-                        val resCore = executeWithUserJwt(apiKey) { hdr -> api.upsertUsuariosCore(apiKey, hdr, coreList) }
+                        val resCore = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.upsertUsuariosCore(apiKey, hdr, coreList) }
                         if (resCore.isSuccessful) {
                             Log.i(TAG, "Perfil de usuário ${usuario.email} (Core) sincronizado com sucesso!")
                             true
@@ -1933,13 +2212,137 @@ object SupabaseSyncClient {
         }
     }
 
+    private fun telemetryKeyPrefix(email: String): String {
+        return email.trim().lowercase(java.util.Locale.ROOT)
+    }
+
+    private fun reconcileRemoteDeviceTelemetry(email: String, remoteInfo: UsuarioDispositivoInfo?) {
+        if (remoteInfo == null) return
+        val ctx = appContext ?: return
+        val key = telemetryKeyPrefix(email)
+        if (key.isBlank()) return
+        try {
+            val prefs = ctx.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            val localCount = prefs.getInt("telemetry_acessos_$key", 0)
+            val localSync = prefs.getString("telemetry_sync_$key", "").orEmpty()
+            val editor = prefs.edit()
+            var changed = false
+            if (remoteInfo.totalAcessos > localCount) {
+                editor.putInt("telemetry_acessos_$key", remoteInfo.totalAcessos)
+                changed = true
+            }
+            if (localSync.isBlank() && remoteInfo.ultimaSincronizacao.isNotBlank()) {
+                editor.putString("telemetry_sync_$key", remoteInfo.ultimaSincronizacao)
+                changed = true
+            }
+            if (changed) editor.apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun detectConnectionType(ctx: android.content.Context?): String {
+        if (ctx == null) return "Desconhecida"
+        return try {
+            val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return "Desconhecida"
+            val network = cm.activeNetwork ?: return "Offline"
+            val caps = cm.getNetworkCapabilities(network) ?: return "Offline"
+            when {
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "Dados móveis"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "Outra"
+            }
+        } catch (_: Exception) {
+            "Desconhecida"
+        }
+    }
+
+    private fun detectScreenCategoryAndDp(ctx: android.content.Context?): String {
+        if (ctx == null) return "Desconhecida"
+        return try {
+            val dm = ctx.resources.displayMetrics
+            val density = dm.density.takeIf { it > 0f } ?: 1f
+            val widthDp = (dm.widthPixels / density).roundToInt()
+            val heightDp = (dm.heightPixels / density).roundToInt()
+            val smallestDp = minOf(widthDp, heightDp)
+            val category = if (smallestDp >= 600) "Tablet" else "Celular"
+            "$category (${widthDp}x${heightDp} dp)"
+        } catch (_: Exception) {
+            "Desconhecida"
+        }
+    }
+
+    private fun buildUsuarioDispositivoInfo(
+        email: String,
+        incrementAccess: Boolean,
+        syncTimestampOverride: String? = null
+    ): UsuarioDispositivoInfo {
+        val ctx = appContext
+        val key = telemetryKeyPrefix(email)
+        val prefs = ctx?.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val currentCount = prefs?.getInt("telemetry_acessos_$key", 0) ?: 0
+        val finalCount = if (incrementAccess) {
+            val next = currentCount + 1
+            prefs?.edit()?.putInt("telemetry_acessos_$key", next)?.apply()
+            next
+        } else {
+            currentCount.coerceAtLeast(1)
+        }
+
+        val finalSync = if (!syncTimestampOverride.isNullOrBlank()) {
+            prefs?.edit()?.putString("telemetry_sync_$key", syncTimestampOverride)?.apply()
+            syncTimestampOverride
+        } else {
+            prefs?.getString("telemetry_sync_$key", "").orEmpty()
+        }
+
+        val rawManufacturer = android.os.Build.MANUFACTURER.orEmpty().trim()
+        val manufacturer = rawManufacturer.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(java.util.Locale.ROOT) else it.toString()
+        }
+        val model = android.os.Build.MODEL.orEmpty().trim()
+        val androidVersion = "Android ${android.os.Build.VERSION.RELEASE.orEmpty()} (API ${android.os.Build.VERSION.SDK_INT})"
+
+        return UsuarioDispositivoInfo(
+            versaoApp = BuildConfig.VERSION_NAME,
+            modeloDispositivo = model,
+            fabricante = manufacturer,
+            versaoAndroid = androidVersion,
+            tipoConexao = detectConnectionType(ctx),
+            categoriaTela = detectScreenCategoryAndDp(ctx),
+            totalAcessos = finalCount,
+            ultimaSincronizacao = finalSync
+        )
+    }
+
     suspend fun updateUsuarioUltimoAcesso(email: String, ultimoAcesso: String): Boolean = withContext(Dispatchers.IO) {
         val cleanEmail = email.trim()
         if (cleanEmail.isBlank()) return@withContext false
         val api = getApi() ?: return@withContext false
         val apiKey = getSupabaseKey() ?: return@withContext false
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            if (!hasActiveUserJwt()) onAuthSessionRequired?.invoke()
+            return@withContext false
+        }
         try {
-            val res = executeWithUserJwt(apiKey) { hdr ->
+            val deviceInfo = buildUsuarioDispositivoInfo(cleanEmail, incrementAccess = true)
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr ->
+                api.patchUsuarioAcessoTelemetria(
+                    apiKey = apiKey,
+                    authHeader = hdr,
+                    emailQuery = "eq.$cleanEmail",
+                    body = UsuarioAcessoTelemetriaPatch(
+                        ultimoAcesso = ultimoAcesso,
+                        infoDispositivo = deviceInfo
+                    )
+                )
+            }
+            if (res.isSuccessful) return@withContext true
+
+            // Fallback seguro caso a coluna info_dispositivo ainda não tenha sido criada no Supabase
+            val fallbackRes = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr ->
                 api.patchUsuarioUltimoAcesso(
                     apiKey = apiKey,
                     authHeader = hdr,
@@ -1947,9 +2350,40 @@ object SupabaseSyncClient {
                     body = UsuarioUltimoAcessoPatch(ultimoAcesso = ultimoAcesso)
                 )
             }
+            fallbackRes.isSuccessful
+        } catch (e: Exception) {
+            Log.w(TAG, "Aviso ao atualizar ultimo_acesso/info_dispositivo no Supabase: ${e.message}")
+            false
+        }
+    }
+
+    suspend fun updateUsuarioUltimaSincronizacao(email: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank()) return@withContext false
+        val api = getApi() ?: return@withContext false
+        val apiKey = getSupabaseKey() ?: return@withContext false
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            return@withContext false
+        }
+        try {
+            val sdf = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm:ss", java.util.Locale.getDefault())
+            val syncNow = sdf.format(java.util.Date())
+            val deviceInfo = buildUsuarioDispositivoInfo(
+                email = cleanEmail,
+                incrementAccess = false,
+                syncTimestampOverride = syncNow
+            )
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr ->
+                api.patchUsuarioInfoDispositivo(
+                    apiKey = apiKey,
+                    authHeader = hdr,
+                    emailQuery = "eq.$cleanEmail",
+                    body = UsuarioInfoDispositivoPatch(infoDispositivo = deviceInfo)
+                )
+            }
             res.isSuccessful
         } catch (e: Exception) {
-            Log.w(TAG, "Aviso ao atualizar ultimo_acesso no Supabase: ${e.message}")
+            Log.w(TAG, "Aviso ao atualizar ultima_sincronizacao no Supabase: ${e.message}")
             false
         }
     }
@@ -1959,8 +2393,12 @@ object SupabaseSyncClient {
         if (cleanEmail.isBlank()) return@withContext false
         val api = getApi() ?: return@withContext false
         val apiKey = getSupabaseKey() ?: return@withContext false
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            if (!hasActiveUserJwt()) onAuthSessionRequired?.invoke()
+            return@withContext false
+        }
         try {
-            val res = executeWithUserJwt(apiKey) { hdr ->
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr ->
                 api.patchUsuarioTheme(
                     apiKey = apiKey,
                     authHeader = hdr,
@@ -2164,20 +2602,27 @@ object SupabaseSyncClient {
         val api = getApi() ?: return@withContext Pair(false, "Supabase não configurado (SUPABASE_URL ou ANON_KEY ausente)")
         val apiKey = getSupabaseKey() ?: return@withContext Pair(false, "Chave anon do Supabase ausente")
 
+        val jwtEmail = extractJwtEmail(cachedAccessToken)
+        val effectiveEmail = if (jwtEmail.isNotBlank() && (dia.usuarioEmail.isBlank() || dia.usuarioEmail.equals(jwtEmail, ignoreCase = true))) {
+            jwtEmail
+        } else {
+            dia.usuarioEmail
+        }
+
         val isoDate = toIsoDate(dia.data)
         val brDate = normalizeDateToBr(dia.data)
 
-        val diaIso = dia.copy(data = isoDate)
+        val diaIso = dia.copy(data = isoDate, usuarioEmail = effectiveEmail)
         val diaIsoSimple = DiaBloqueadoSimplePayload(
             data = isoDate,
-            usuarioEmail = dia.usuarioEmail,
+            usuarioEmail = effectiveEmail,
             motivo = dia.motivo
         )
 
-        val diaBr = dia.copy(data = brDate)
+        val diaBr = dia.copy(data = brDate, usuarioEmail = effectiveEmail)
         val diaBrSimple = DiaBloqueadoSimplePayload(
             data = brDate,
-            usuarioEmail = dia.usuarioEmail,
+            usuarioEmail = effectiveEmail,
             motivo = dia.motivo
         )
 
@@ -2824,34 +3269,40 @@ object SupabaseSyncClient {
     suspend fun syncEmpresa(empresa: com.priorizedev.brizza.data.model.Empresa): Boolean = withContext(Dispatchers.IO) {
         val api = getApi() ?: return@withContext false
         val apiKey = getSupabaseKey() ?: return@withContext false
+        val jwtEmail = extractJwtEmail(cachedAccessToken)
+        val normalizedEmpresa = if (jwtEmail.isNotBlank() && (empresa.usuarioEmail.isBlank() || empresa.usuarioEmail.equals(jwtEmail, ignoreCase = true))) {
+            empresa.copy(usuarioEmail = jwtEmail)
+        } else {
+            empresa
+        }
         try {
-            val res = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresas(apiKey, hdr, listOf(empresa.toConfigUpsertDto())) }
+            val res = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresas(apiKey, hdr, listOf(normalizedEmpresa.toConfigUpsertDto())) }
             if (res.isSuccessful) {
-                Log.i(TAG, "Configuração da empresa '${empresa.nome}' sincronizada na tabela 'empresas' com sucesso!")
+                Log.i(TAG, "Configuração da empresa '${normalizedEmpresa.nome}' sincronizada na tabela 'empresas' com sucesso!")
                 true
             } else {
                 val errorBody = res.errorBody()?.string() ?: ""
                 Log.w(TAG, "Aviso ao sincronizar empresa completa (${res.code()}): $errorBody. Tentando fallback sem titulo_orcamento...")
-                val resSemTitulo = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemTitulo(apiKey, hdr, listOf(empresa.toSemTituloDto())) }
+                val resSemTitulo = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemTitulo(apiKey, hdr, listOf(normalizedEmpresa.toSemTituloDto())) }
                 if (resSemTitulo.isSuccessful) {
-                    Log.i(TAG, "Configuração da empresa '${empresa.nome}' sincronizada (sem titulo_orcamento) na tabela 'empresas' com sucesso!")
+                    Log.i(TAG, "Configuração da empresa '${normalizedEmpresa.nome}' sincronizada (sem titulo_orcamento) na tabela 'empresas' com sucesso!")
                     true
                 } else {
                     Log.w(TAG, "Aviso ao sincronizar empresa sem titulo_orcamento (${resSemTitulo.code()}). Tentando fallback sem logo_url...")
-                    val resSemLogo = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemLogo(apiKey, hdr, listOf(empresa.toSemLogoDto())) }
+                    val resSemLogo = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemLogo(apiKey, hdr, listOf(normalizedEmpresa.toSemLogoDto())) }
                     if (resSemLogo.isSuccessful) {
-                        Log.i(TAG, "Configuração da empresa '${empresa.nome}' sincronizada (sem logo_url) na tabela 'empresas' com sucesso!")
+                        Log.i(TAG, "Configuração da empresa '${normalizedEmpresa.nome}' sincronizada (sem logo_url) na tabela 'empresas' com sucesso!")
                         true
                     } else {
                         Log.w(TAG, "Aviso ao sincronizar empresa sem logo_url (${resSemLogo.code()}). Tentando fallback sem cor_padrao...")
-                        val resSemCor = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemCor(apiKey, hdr, listOf(empresa.toSemCorDto())) }
+                        val resSemCor = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasSemCor(apiKey, hdr, listOf(normalizedEmpresa.toSemCorDto())) }
                         if (resSemCor.isSuccessful) {
-                            Log.i(TAG, "Configuração da empresa '${empresa.nome}' sincronizada (sem cor_padrao) na tabela 'empresas' com sucesso!")
+                            Log.i(TAG, "Configuração da empresa '${normalizedEmpresa.nome}' sincronizada (sem cor_padrao) na tabela 'empresas' com sucesso!")
                             true
                         } else {
-                            val resCore = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasCore(apiKey, hdr, listOf(empresa.toCoreDto())) }
+                            val resCore = executeWithUserJwt(apiKey) { hdr -> api.upsertEmpresasCore(apiKey, hdr, listOf(normalizedEmpresa.toCoreDto())) }
                             if (resCore.isSuccessful) {
-                                Log.i(TAG, "Configuração da empresa '${empresa.nome}' sincronizada (core) na tabela 'empresas' com sucesso!")
+                                Log.i(TAG, "Configuração da empresa '${normalizedEmpresa.nome}' sincronizada (core) na tabela 'empresas' com sucesso!")
                                 true
                             } else {
                                 Log.e(TAG, "Erro ao sincronizar empresa no Supabase (core): ${resCore.code()} - ${resCore.errorBody()?.string()}")
@@ -2972,14 +3423,23 @@ object SupabaseSyncClient {
     suspend fun syncRelatorioErro(relatorio: com.priorizedev.brizza.data.model.RelatorioErro): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
         val api = getApi() ?: return@withContext Pair(false, "Supabase não configurado")
         val apiKey = getSupabaseKey() ?: return@withContext Pair(false, "Chave do Supabase ausente")
+        if (checkUserJwtSession() != JwtSessionStatus.VALID) {
+            return@withContext Pair(false, "Sessão não autenticada")
+        }
+        val jwtEmail = extractJwtEmail(cachedAccessToken)
+        val normalizedRelatorio = if (jwtEmail.isNotBlank() && (relatorio.usuarioEmail.isBlank() || relatorio.usuarioEmail.equals(jwtEmail, ignoreCase = true))) {
+            relatorio.copy(usuarioEmail = jwtEmail)
+        } else {
+            relatorio
+        }
         try {
-            val res = executeWithUserJwt(apiKey) { hdr -> api.upsertRelatoriosErros(apiKey, hdr, listOf(relatorio)) }
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { hdr -> api.upsertRelatoriosErros(apiKey, hdr, listOf(normalizedRelatorio)) }
             if (res.isSuccessful) {
-                Log.i(TAG, "Relatório de erro '${relatorio.id}' salvo na tabela 'relatorios_erros' com sucesso!")
+                Log.i(TAG, "Relatório de erro '${normalizedRelatorio.id}' salvo na tabela 'relatorios_erros' com sucesso!")
                 Pair(true, null)
             } else {
                 val errBody = res.errorBody()?.string() ?: res.message()
-                Log.e(TAG, "Erro ao salvar relatório de erro '${relatorio.id}': ${res.code()} - $errBody")
+                Log.e(TAG, "Erro ao salvar relatório de erro '${normalizedRelatorio.id}': ${res.code()} - $errBody")
                 Pair(false, errBody)
             }
         } catch (e: Exception) {
@@ -3116,8 +3576,17 @@ object SupabaseSyncClient {
         if (items.isEmpty()) return@withContext true
         val api = getApi() ?: return@withContext false
         val apiKey = getSupabaseKey() ?: return@withContext false
+        val jwtEmail = extractJwtEmail(cachedAccessToken)
+        val scopedItems = if (jwtEmail.isNotBlank()) {
+            items
+                .filter { it.usuarioEmail.isBlank() || it.usuarioEmail.equals(jwtEmail, ignoreCase = true) }
+                .map { if (it.usuarioEmail != jwtEmail) it.copy(usuarioEmail = jwtEmail) else it }
+        } else {
+            items
+        }
+        if (scopedItems.isEmpty()) return@withContext true
         try {
-            val res = executeWithUserJwt(apiKey) { hdr -> api.upsertHistoricoAssinaturas(apiKey, hdr, items) }
+            val res = executeWithUserJwt(apiKey) { hdr -> api.upsertHistoricoAssinaturas(apiKey, hdr, scopedItems) }
             if (res.isSuccessful) {
                 true
             } else {
@@ -3203,5 +3672,86 @@ object SupabaseSyncClient {
             array.put(obj)
         }
         return array.toString()
+    }
+
+    data class EdgeFunctionCallResult(
+        val isSuccess: Boolean,
+        val httpCode: Int,
+        val body: String,
+        val errorBody: String
+    )
+
+    private val edgeFunctionOkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private fun getEdgeFunctionApi(): SupabaseApi? {
+        val baseUrl = getSupabaseUrl() ?: return null
+        return try {
+            Retrofit.Builder()
+                .baseUrl(baseUrl)
+                .client(edgeFunctionOkHttpClient)
+                .addConverterFactory(MoshiConverterFactory.create(moshi))
+                .build()
+                .create(SupabaseApi::class.java)
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao instanciar Edge Function API: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Chama uma Supabase Edge Function autenticada exclusivamente com o JWT do usuário logado.
+     * Renova o token automaticamente se estiver expirado e nunca envia chamadas anônimas.
+     */
+    suspend fun invokeEdgeFunction(functionName: String, jsonPayload: String): EdgeFunctionCallResult {
+        val api = getEdgeFunctionApi() ?: return EdgeFunctionCallResult(
+            isSuccess = false,
+            httpCode = 0,
+            body = "",
+            errorBody = "Supabase não configurado no aplicativo."
+        )
+        val apiKey = getSupabaseKey() ?: return EdgeFunctionCallResult(
+            isSuccess = false,
+            httpCode = 0,
+            body = "",
+            errorBody = "Chave pública do Supabase ausente."
+        )
+        return try {
+            val reqBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+            val res = executeWithUserJwt(apiKey, requireUserJwt = true) { authHeader ->
+                api.invokeEdgeFunction(
+                    apiKey = apiKey,
+                    authHeader = authHeader,
+                    functionName = functionName,
+                    body = reqBody
+                )
+            }
+            if (res.isSuccessful) {
+                EdgeFunctionCallResult(
+                    isSuccess = true,
+                    httpCode = res.code(),
+                    body = res.body()?.string().orEmpty(),
+                    errorBody = ""
+                )
+            } else {
+                EdgeFunctionCallResult(
+                    isSuccess = false,
+                    httpCode = res.code(),
+                    body = "",
+                    errorBody = res.errorBody()?.string().orEmpty().ifBlank { res.message() }
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exceção ao chamar Edge Function '$functionName': ${e.message}", e)
+            EdgeFunctionCallResult(
+                isSuccess = false,
+                httpCode = -1,
+                body = "",
+                errorBody = e.localizedMessage ?: "Falha de rede ao comunicar com o servidor."
+            )
+        }
     }
 }

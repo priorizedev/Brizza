@@ -99,6 +99,28 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
     private val _themeState = MutableStateFlow<Boolean?>(null)
     val themeState: StateFlow<Boolean?> = _themeState.asStateFlow()
 
+    // Aviso e pré-preenchimento de e-mail quando sessão antiga sem JWT exige novo login
+    private val _reloginNoticeMessage = MutableStateFlow<String?>(null)
+    val reloginNoticeMessage: StateFlow<String?> = _reloginNoticeMessage.asStateFlow()
+
+    private val _prefillLoginEmail = MutableStateFlow("")
+    val prefillLoginEmail: StateFlow<String> = _prefillLoginEmail.asStateFlow()
+
+    fun clearReloginNotice() {
+        _reloginNoticeMessage.value = null
+    }
+
+    private fun handleMissingOrExpiredJwtSession(emailToPrefill: String = _userEmail.value) {
+        val cleanEmail = emailToPrefill.trim()
+        if (cleanEmail.isNotBlank()) {
+            _prefillLoginEmail.value = cleanEmail
+        }
+        _reloginNoticeMessage.value = "Sua sessão de segurança expirou. Faça login novamente para continuar sincronizando seus dados na nuvem."
+        com.priorizedev.brizza.data.api.SupabaseSyncClient.clearAuthSession()
+        sharedPrefs.edit().remove("logged_in_email").apply()
+        _isLoggedIn.value = false
+    }
+
     private fun loadSavedThemeMode(): Boolean? {
         return when (sharedPrefs.getString("theme_mode", null)) {
             "light" -> false
@@ -896,6 +918,14 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
         // 1. Restaura a preferência de tema salva (Claro, Escuro ou Sistema)
         _themeState.value = loadSavedThemeMode()
 
+        com.priorizedev.brizza.data.api.SupabaseSyncClient.onAuthSessionRequired = {
+            viewModelScope.launch {
+                if (_isLoggedIn.value) {
+                    handleMissingOrExpiredJwtSession(_userEmail.value)
+                }
+            }
+        }
+
         // 2. Verifica se é a primeira abertura após instalação/atualização (via diretório sem backup automático)
         val firstOpenMarker = java.io.File(context.noBackupFilesDir, "brizza_first_open_v1_15.marker")
         val isFirstLaunchAfterInstall = !firstOpenMarker.exists()
@@ -922,6 +952,12 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                     try {
                         val user = repository.getUsuarioByEmail(savedEmail)
                         if (user != null) {
+                            val jwtStatus = com.priorizedev.brizza.data.api.SupabaseSyncClient.checkUserJwtSession()
+                            if (jwtStatus == com.priorizedev.brizza.data.api.SupabaseSyncClient.JwtSessionStatus.MISSING_OR_REVOKED) {
+                                handleMissingOrExpiredJwtSession(savedEmail)
+                                return@launch
+                            }
+
                             updateUserSessionState(user)
                             _isLoggedIn.value = true
                             
@@ -935,14 +971,14 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                             }
                             _themeState.value = resolvedTheme
                             
-                            // Salva e atualiza ultimo_acesso via PATCH sem risco de sobrescrever o plano no Supabase
+                            // Salva ultimo_acesso localmente e só envia ao Supabase se houver sessão JWT válida
                             val updatedUser = user.copy(ultimoAcesso = currentAccessStr)
                             repository.insertUsuario(updatedUser)
-                            com.priorizedev.brizza.data.api.SupabaseSyncClient.updateUsuarioUltimoAcesso(user.email, currentAccessStr)
-
-                            // Sincronização inicial em background e consulta da assinatura no Stripe
-                            triggerAutoSync()
-                            verificarAssinaturaStripe()
+                            if (jwtStatus == com.priorizedev.brizza.data.api.SupabaseSyncClient.JwtSessionStatus.VALID) {
+                                com.priorizedev.brizza.data.api.SupabaseSyncClient.updateUsuarioUltimoAcesso(user.email, currentAccessStr)
+                                triggerAutoSync()
+                                verificarAssinaturaStripe()
+                            }
                         } else {
                             sharedPrefs.edit().remove("logged_in_email").commit()
                             _isLoggedIn.value = false
@@ -963,7 +999,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                         syncDeletedRecordsToSupabase()
                         val deletedRaw = getDeletedIdsFromPrefs()
                         val deletedIdsSet = deletedRaw.map { it.substringAfter(":") }.toSet()
-                        com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+                        com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                            database = repository.database,
+                            loggedInEmail = _userEmail.value,
+                            isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+                        )
                         com.priorizedev.brizza.data.api.SupabaseSyncClient.downloadAllData(repository.database, _userEmail.value, deletedIdsSet)
                         
                         // Reload user state post daily/periodic sync and verify Stripe
@@ -1086,7 +1126,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                     val deletedIdsSet = deletedRaw.map { it.substringAfter(":") }.toSet()
                     
                     // 1. Send local offline changes first
-                    val syncRes = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+                    val syncRes = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                        database = repository.database,
+                        loggedInEmail = _userEmail.value,
+                        isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+                    )
                     // 2. Fetch latest online data from Supabase if local sync succeeded (sem sobrescrever status do Stripe)
                     val isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
                     if (syncRes is com.priorizedev.brizza.data.api.SyncResult.Success) {
@@ -1270,7 +1314,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                 repository.insertMarcasEquipamentos(entities)
                 // Upload newly seeded brands
                 try {
-                    com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+                    com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                        database = repository.database,
+                        loggedInEmail = _userEmail.value,
+                        isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+                    )
                 } catch (ex: Exception) {
                     android.util.Log.e("ClimaGestViewModel", "Error uploading seeded brands: ${ex.message}")
                 }
@@ -1418,6 +1466,8 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                         ensureClientAccountDataSynced(resolvedUser.email, resolvedUser.nome)
                     }
 
+                    _reloginNoticeMessage.value = null
+                    _prefillLoginEmail.value = ""
                     _isLoggedIn.value = true
                     
                     // Trigger autoSync and Stripe subscription verification in background
@@ -1717,15 +1767,12 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
         viewModelScope.launch {
             try {
                 val normalizedTipo = if (tipoConta.equals("CLIENTE", ignoreCase = true)) "CLIENTE" else "TECNICO"
-                var existing = repository.getUsuarioByEmail(emailInput)
-                if (existing == null) {
-                    existing = com.priorizedev.brizza.data.api.SupabaseSyncClient.fetchUsuarioByEmail(emailInput)?.toUsuario(null)
-                }
-                
+                val existing = repository.getUsuarioByEmail(emailInput)
+
                 if (existing != null) {
                     onResult(false, "Este e-mail já está cadastrado.")
                 } else {
-                    // Try to register user in Supabase Auth first
+                    // Cadastra diretamente no Supabase Auth (evita consulta anon na tabela usuarios protegida por RLS)
                     val signUpRes = com.priorizedev.brizza.data.api.SupabaseSyncClient.signUpAuth(emailInput, passwordInput)
                     
                     when (signUpRes) {
@@ -1816,7 +1863,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                             // Sincroniza em segundo plano os outros dados
                             viewModelScope.launch {
                                 try {
-                                    com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+                                    com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                                        database = repository.database,
+                                        loggedInEmail = _userEmail.value,
+                                        isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+                                    )
                                 } catch (syncEx: Exception) {
                                     android.util.Log.e("ClimaGestViewModel", "Erro ao sincronizar pós-cadastro: ${syncEx.message}", syncEx)
                                 }
@@ -1890,7 +1941,15 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                             onResult(true, msg)
                         }
                         is com.priorizedev.brizza.data.api.AuthResult.Error -> {
-                            onResult(false, signUpRes.message)
+                            val friendlyError = if (
+                                signUpRes.message.contains("already registered", ignoreCase = true) ||
+                                signUpRes.message.contains("already exists", ignoreCase = true)
+                            ) {
+                                "Este e-mail já está cadastrado. Faça login ou recupere sua senha."
+                            } else {
+                                signUpRes.message
+                            }
+                            onResult(false, friendlyError)
                         }
                     }
                 }
@@ -1988,7 +2047,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
             val deletedIdsSet = deletedRaw.map { it.substringAfter(":") }.toSet()
             
             // 1. Upload local data to Supabase
-            val resUpload = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+            val resUpload = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                database = repository.database,
+                loggedInEmail = _userEmail.value,
+                isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+            )
             
             if (resUpload is com.priorizedev.brizza.data.api.SyncResult.Success) {
                 if (email.isNotBlank()) {
@@ -2513,7 +2576,7 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                             onResult?.invoke("Nenhum cadastro de cliente encontrado no Stripe para o e-mail $email.")
                         }
                         is com.priorizedev.brizza.data.api.SubscriptionCheckResult.NotConfigured -> {
-                            val msg = "A API do Stripe não está configurada nos Secrets do AI Studio. Configure a chave STRIPE_SECRET_KEY."
+                            val msg = "Serviço de assinaturas Stripe não configurado no servidor (Edge Function stripe-billing no Supabase)."
                             _lastStripeError.value = msg
                             val user = repository.getUsuarioByEmail(email)
                             if (user != null && user.isManualPremium()) {
@@ -3812,7 +3875,11 @@ class ClimaGestViewModel(private val repository: AppRepository, private val cont
                 repository.insertOrdemServico(os)
 
                 // 6. Força sincronização direta com Supabase
-                val syncResult = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(repository.database)
+                val syncResult = com.priorizedev.brizza.data.api.SupabaseSyncClient.syncAllData(
+                    database = repository.database,
+                    loggedInEmail = _userEmail.value,
+                    isClientAccount = _userAccountType.value.equals("CLIENTE", ignoreCase = true)
+                )
                 when (syncResult) {
                     is com.priorizedev.brizza.data.api.SyncResult.Success -> {
                         onResult(true, "Dados de teste cadastrados e sincronizados com o Supabase com sucesso!")

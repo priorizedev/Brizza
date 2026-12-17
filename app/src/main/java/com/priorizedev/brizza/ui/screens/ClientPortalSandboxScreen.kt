@@ -2985,13 +2985,6 @@ fun ClientTecnicoInfoScreen(
     LaunchedEffect(isVinculado, client.usuarioEmail) {
         if (isVinculado) {
             try {
-                val remoteUser = SupabaseSyncClient.fetchUsuarioByEmail(client.usuarioEmail)
-                if (remoteUser != null) {
-                    if (remoteUser.nome.isNotBlank()) remoteResponsavelNome = remoteUser.nome
-                    if (remoteUser.email.isNotBlank()) remoteResponsavelEmail = remoteUser.email
-                }
-            } catch (_: Exception) {}
-            try {
                 val remoteEmp = SupabaseSyncClient.fetchEmpresa(client.usuarioEmail)
                 if (remoteEmp != null) {
                     if (remoteEmp.nome.isNotBlank()) remoteEmpresaNome = remoteEmp.nome

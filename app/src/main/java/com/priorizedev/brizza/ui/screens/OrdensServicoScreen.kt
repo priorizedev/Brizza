@@ -1872,9 +1872,10 @@ fun DummyLegacyBlock(viewModel: ClimaGestViewModel) {
     }
 }
 
+@Suppress("unused")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OrdemServicoDetalhesScreen(
+private fun LegacyOrdemServicoDetalhesScreen(
     ordemId: String,
     viewModel: ClimaGestViewModel,
     onBack: () -> Unit,
@@ -4709,17 +4710,17 @@ fun PecaCardWithDelete(
     onQuantityChange: (Double) -> Unit,
     onDelete: () -> Unit
 ) {
-    val isDark = false
+    val isDark = MaterialTheme.colorScheme.background == Color(0xFF0B0F19)
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isDark) Color(0xFF161E2E) else Color(0xFFF8FAFC)
+            containerColor = if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC)
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        border = BorderStroke(1.dp, if (isDark) Color(0xFF161E2E) else Color(0xFFE2E8F0))
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f))
     ) {
         Column(
             modifier = Modifier
@@ -4793,8 +4794,8 @@ fun PecaCardWithDelete(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier
-                        .background(if (isDark) Color(0xFF161E2E) else Color.White, RoundedCornerShape(8.dp))
-                        .border(1.dp, if (isDark) Color(0xFF161E2E) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
                     IconButton(
